@@ -6,7 +6,7 @@ const pick = a => a[Math.random() * a.length | 0];
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const LV = ['A1', 'A2', 'B1', 'B2', 'C1'];
 const plain = s => s.toLowerCase().replace(/đ/g, 'd').normalize('NFD').replace(/[\u0300-\u036f]/g, '');
-const norm = s => s.toLowerCase().normalize('NFC').replace(/[^\p{L}\p{N}\s]/gu, ' ').replace(/\s+/g, ' ').trim();
+const norm = s => s.toLowerCase().normalize('NFC').replace(/['’‘]/g, '').replace(/[^\p{L}\p{N}\s]/gu, ' ').replace(/\s+/g, ' ').trim();
 const IC = {
   play: '<path d="M7 4l13 8-13 8z" fill="currentColor"/>', pause: '<path d="M8 5v14M16 5v14" stroke-width="4"/>',
   prev: '<path d="M19 5v14L8 12zM5 5v14"/>', next: '<path d="M5 5v14l11-7zM19 5v14"/>',
@@ -25,10 +25,13 @@ const dayNo = (d = new Date()) => Math.floor((d.getTime() - d.getTimezoneOffset(
 const dayKey = (d = new Date()) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 
 // ---------- Tiến độ ----------
-const KEY = 'cau-cs-v1';
+// Mỗi khoá có tiến độ riêng. S luôn trỏ tới khoá đang mở.
+const KEYS = { cs: 'cau-cs-v1', en: 'cau-en-v1' }, DOCS = { cs: 'progress', en: 'progress-en' };
 const blank = () => ({ set: { lv: 'A1', goal: 10, speed: 1, t: 0 }, cards: {}, log: {}, dlg: {}, gram: {}, notes: {}, ear: [0, 0], reset: 0 });
-let S = blank();
-try { S = Object.assign(blank(), JSON.parse(localStorage.getItem(KEY) || '{}')); } catch { }
+let LANG = 'cs'; try { if (localStorage.getItem('cau-lang') === 'en') LANG = 'en'; } catch { }
+const ST = {};
+for (const l in KEYS) { let o = blank(); try { o = Object.assign(o, JSON.parse(localStorage.getItem(KEYS[l]) || '{}')); } catch { } ST[l] = { S: o, ref: null, synced: false, last: '', timer: 0, chain: Promise.resolve() }; }
+let S = ST[LANG].S, C = COURSES[LANG];
 // Gộp tiến độ từ hai thiết bị: thẻ nào mới hơn thì giữ, số liệu ngày lấy giá trị lớn hơn.
 function merge(a, b) {
   if ((a.reset || 0) !== (b.reset || 0)) return (a.reset || 0) > (b.reset || 0) ? a : Object.assign(blank(), b);
@@ -41,28 +44,30 @@ function merge(a, b) {
   o.notes = { ...b.notes, ...a.notes }; o.ear = (b.ear?.[1] || 0) > a.ear[1] ? b.ear : a.ear;
   return o;
 }
-let ref = null, synced = false, saveT = 0, lastJson = '';
-function save() {
-  try { localStorage.setItem(KEY, JSON.stringify(S)); } catch { }
-  clearTimeout(saveT); saveT = setTimeout(push, 1500);
-}
-let pushing = Promise.resolve();
-function push() {
-  if (!ref || !synced) return;
-  pushing = pushing.then(async () => { const j = JSON.stringify(S); if (j === lastJson) return; try { await ref.set({ json: j }); lastJson = j; } catch (e) { console.warn('Chưa lưu được lên tài khoản', e); } });
+const keep = l => { try { localStorage.setItem(KEYS[l], JSON.stringify(ST[l].S)); } catch { } };
+const later = l => { clearTimeout(ST[l].timer); ST[l].timer = setTimeout(() => push(l), 1500); };
+function save() { ST[LANG].S = S; keep(LANG); later(LANG); }
+function push(l) {
+  const x = ST[l]; if (!x.ref || !x.synced) return;
+  x.chain = x.chain.then(async () => { const j = JSON.stringify(x.S); if (j === x.last) return; try { await x.ref.set({ json: j }); x.last = j; } catch (e) { console.warn('Chưa lưu được lên tài khoản', e); } });
 }
 async function connect(onChange) {
   if (!window.claude?.use) return;
   const [db, user] = await Promise.all([claude.use('db'), claude.use('user')]);
   const id = await user?.id?.(); if (!db || !id) return;
-  ref = db.doc(`data/users/${id}/progress`);
-  ref.onSnapshot(sn => {
-    if (sn.metadata?.fromCache && !sn.exists) return;
-    if (sn.exists) { const j = sn.data().json; if (j !== lastJson) { try { const before = JSON.stringify(S); S = merge(S, JSON.parse(j)); lastJson = j; if (JSON.stringify(S) !== before) { try { localStorage.setItem(KEY, JSON.stringify(S)); } catch { } onChange(); } } catch { } } }
-    if (!sn.metadata?.fromCache) { synced = true; clearTimeout(saveT); saveT = setTimeout(push, 1500); }
-  }, () => { });
+  for (const l in ST) {
+    const x = ST[l]; x.ref = db.doc(`data/users/${id}/${DOCS[l]}`);
+    x.ref.onSnapshot(sn => {
+      if (sn.metadata?.fromCache && !sn.exists) return;
+      if (sn.exists) {
+        const j = sn.data().json;
+        if (j !== x.last) try { const before = JSON.stringify(x.S); x.S = merge(x.S, JSON.parse(j)); x.last = j; if (l === LANG) S = x.S; if (JSON.stringify(x.S) !== before) { keep(l); if (l === LANG) onChange(); } } catch { }
+      }
+      if (!sn.metadata?.fromCache) { x.synced = true; later(l); }
+    }, () => { });
+  }
 }
-addEventListener('visibilitychange', () => { if (document.hidden) push(); });
+addEventListener('visibilitychange', () => { if (document.hidden) for (const l in ST) push(l); });
 const today = () => S.log[dayKey()] ||= {};
 function count(k, n = 1) { const t = today(); t[k] = (t[k] || 0) + n; save(); }
 function streak() { let n = 0; const d = new Date(); if (!active(dayKey(d))) d.setDate(d.getDate() - 1); while (active(dayKey(d))) { n++; d.setDate(d.getDate() - 1); } return n; }
@@ -89,8 +94,8 @@ const ivText = n => n < 30 ? `${n} ngày` : n < 365 ? `${Math.round(n / 30)} th�
 // ---------- Âm thanh ----------
 // Mỗi gói .mp3 gồm nhiều câu nối nhau; AUD[key] = [gói, vị trí byte, độ dài, mili giây].
 let AUD = {}, PACKS = []; const packs = {}, au = new Audio(); au.preservesPitch = true; let auRes = null, auUrl = '';
-const loadPack = p => packs[p] ||= fetch(`audio/${PACKS[p]}.mp3`).then(r => { if (!r.ok) throw 0; return r.arrayBuffer(); }).catch(e => { delete packs[p]; throw e; });
-async function clip(key) { const a = AUD[key]; const b = await loadPack(a[0]); return b.slice(a[1], a[1] + a[2]); }
+const loadPack = p => packs[p] ||= fetch(`audio/${p}.mp3`).then(r => { if (!r.ok) throw 0; return r.arrayBuffer(); }).catch(e => { delete packs[p]; throw e; });
+async function clip(key) { const a = AUD[key]; const b = await loadPack(PACKS[a[0]]); return b.slice(a[1], a[1] + a[2]); }
 function stop() { st = 'end'; au.pause(); if (auRes) { const r = auRes; auRes = null; r(false); } }
 // Phát một câu. Trả về true nếu phát hết, false nếu bị dừng.
 let playId = 0, st = 'end'; // st: load, on, end
@@ -133,7 +138,7 @@ let AC; async function envelope(buf, n = 90) {
 }
 const envSvg = (e, c) => `<svg class="env" viewBox="0 0 ${e.length * 4} 58" preserveAspectRatio="none" aria-hidden="true">${e.map((v, i) => `<rect x="${i * 4}" y="${29 - v * 27}" width="2.6" height="${Math.max(2, v * 54)}" rx="1.300" fill="${c}"/>`).join('')}</svg>`;
 function listen() {
-  return new Promise((res, rej) => { const r = new SR(); r.lang = 'cs-CZ'; r.interimResults = false; r.maxAlternatives = 3; let got = null; r.onresult = e => got = [...e.results[0]].map(a => a.transcript); r.onerror = e => rej(e.error); r.onend = () => got ? res(got) : rej('no-speech'); listen.stop = () => r.stop(); try { r.start(); } catch (e) { rej(e); } });
+  return new Promise((res, rej) => { const r = new SR(); r.lang = C.speech; r.interimResults = false; r.maxAlternatives = 3; let got = null; r.onresult = e => got = [...e.results[0]].map(a => a.transcript); r.onerror = e => rej(e.error); r.onend = () => got ? res(got) : rej('no-speech'); listen.stop = () => r.stop(); try { r.start(); } catch (e) { rej(e); } });
 }
 // So câu nói với câu mẫu theo từng từ (chuỗi con chung dài nhất).
 function diff(target, said, loose = false) {
